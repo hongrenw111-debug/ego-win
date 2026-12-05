@@ -1,0 +1,3 @@
+ego-lite upstream commit: 4cf79356509bccdead17863250b442f60a881c25
+package: package/ego-browser
+license: MIT (see LICENSE.upstream)

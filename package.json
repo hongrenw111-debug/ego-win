@@ -1,0 +1,20 @@
+{
+  "name": "ego-win",
+  "version": "0.1.0",
+  "description": "Windows-native host for the ego-lite browser harness: implements the ego native bindings over CDP so the unmodified upstream SDK runs on Windows",
+  "type": "module",
+  "bin": {
+    "ego-win": "./bin/ego-browser.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.mjs\"",
+    "e2e": "node scripts/e2e.mjs",
+    "combo": "node scripts/combo-suite.mjs",
+    "build:sdk": "node scripts/build-sdk.mjs",
+    "check:hygiene": "node scripts/check-public-hygiene.mjs"
+  },
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

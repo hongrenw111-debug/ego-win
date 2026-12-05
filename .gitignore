@@ -1,0 +1,14 @@
+*.log
+.ego-run/
+node_modules/
+vendor/.sdk-build/
+vendor/upstream/package/ego-browser/artifacts/
+vendor/upstream/package/ego-browser/dist/
+vendor/upstream/package/ego-browser/node_modules/
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+.DS_Store
+Thumbs.db
