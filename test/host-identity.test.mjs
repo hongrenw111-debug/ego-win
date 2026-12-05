@@ -14,6 +14,7 @@ function cdpReplying(result) {
 
 test("the browser process id becomes the pinned parent", async () => {
   const original = process.ppid;
+  const originalDesc = Object.getOwnPropertyDescriptor(process, "ppid");
   try {
     const pinned = await pinBrowserIdentity(
       cdpReplying({ processInfo: [{ type: "browser", id: 4242 }, { type: "renderer", id: 9 }] }),
@@ -21,11 +22,15 @@ test("the browser process id becomes the pinned parent", async () => {
     assert.equal(pinned, 4242);
     assert.equal(process.ppid, 4242);
   } finally {
-    Object.defineProperty(process, "ppid", {
-      value: original,
-      writable: true,
-      configurable: true,
-    });
+    if (originalDesc) {
+      Object.defineProperty(process, "ppid", originalDesc);
+    } else {
+      Object.defineProperty(process, "ppid", {
+        value: original,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
 });
 

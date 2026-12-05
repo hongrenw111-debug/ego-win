@@ -33,12 +33,21 @@ $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 `;
 
+function cleanPowerShellEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toLowerCase() === "psmodulepath") continue;
+    env[k] = v;
+  }
+  return env;
+}
+
 function runPowerShell(script, input) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       POWERSHELL,
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encode(script)],
-      { windowsHide: true },
+      { windowsHide: true, env: cleanPowerShellEnv() },
     );
     let stdout = "";
     let stderr = "";

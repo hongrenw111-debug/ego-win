@@ -18,16 +18,25 @@ export async function pinBrowserIdentity(cdp) {
   if (browserPid === null) return null;
   try {
     Object.defineProperty(process, "ppid", {
-      value: browserPid,
-      writable: true,
+      get: () => browserPid,
       configurable: true,
+      enumerable: true,
     });
+    if (process.ppid !== browserPid) {
+      delete process.ppid;
+      Object.defineProperty(process, "ppid", {
+        value: browserPid,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
   } catch {
     // An engine that forbids the override keeps the real parent, which only
     // costs cross-round page labels.
     return null;
   }
-  return browserPid;
+  return process.ppid === browserPid ? browserPid : null;
 }
 
 async function readBrowserProcessId(cdp) {
