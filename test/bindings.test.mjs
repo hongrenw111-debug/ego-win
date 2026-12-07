@@ -1132,3 +1132,193 @@ test("closeOwnedTabs waits for in-flight createTab and raw Target.createTarget b
   assert.ok(persisted.includes("tab-inflight"));
   assert.ok(persisted.includes("tab-raw-inflight"));
 });
+
+test("active tab tracking is isolated per task space across space switches", async () => {
+  const targets = [
+    { type: "page", targetId: "s1-tab0", url: "https://one.test/0" },
+    { type: "page", targetId: "s1-tab1", url: "https://one.test/1" },
+    { type: "page", targetId: "s2-tab0", url: "https://two.test/0" },
+    { type: "page", targetId: "s2-tab1", url: "https://two.test/1" },
+  ];
+  let createdCount = 0;
+  const cdp = {
+    sent: [],
+    calls: [],
+    transport: {
+      call: async (method, params) => {
+        cdp.calls.push({ method, params });
+        if (method === "Target.getTargets") return { targetInfos: targets };
+        if (method === "Target.createTarget") {
+          const targetId = `created-${++createdCount}`;
+          targets.push({ type: "page", targetId, url: params.url || "about:blank" });
+          return { targetId };
+        }
+        return {};
+      },
+      sendRaw: (payload) => cdp.sent.push(payload),
+      attach: async () => "session-1",
+      close: () => {},
+    },
+  };
+  const spaces = [
+    spaceFixture({ id: 1, name: "space-1", tabTargetId: "s1-tab0", tabTargetIds: ["s1-tab0", "s1-tab1"] }),
+    spaceFixture({ id: 2, name: "space-2", tabTargetId: "s2-tab0", tabTargetIds: ["s2-tab0", "s2-tab1"] }),
+  ];
+  const { bindings } = await bindingsWith({ spaces, cdp });
+
+  // Activate tab 0 in Space 1
+  bindings.useTaskSpace(1);
+  bindings.sendCDPMessage(
+    JSON.stringify({ id: 1, method: "Target.activateTarget", params: { targetId: "s1-tab0" } }),
+  );
+  assert.deepEqual(
+    (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+    [
+      ["s1-tab0", true],
+      ["s1-tab1", false],
+    ],
+  );
+
+  // Switch to Space 2, activate a tab and open a new tab there
+  bindings.useTaskSpace(2);
+  bindings.sendCDPMessage(
+    JSON.stringify({ id: 2, method: "Target.activateTarget", params: { targetId: "s2-tab0" } }),
+  );
+  assert.deepEqual(
+    (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+    [
+      ["s2-tab0", true],
+      ["s2-tab1", false],
+    ],
+  );
+  await bindings.createTab("https://two.test/2");
+
+  // Raw foreground Target.createTarget in Space 2 must not clear Space 1's active tab
+  bindings.sendCDPMessage(
+    JSON.stringify({ id: 3, method: "Target.createTarget", params: { url: "https://two.test/3" } }),
+  );
+  targets.push({ type: "page", targetId: "s2-raw", url: "https://two.test/3" });
+  bindings.observeResponse({ id: 3, result: { targetId: "s2-raw" } });
+
+  // Creating a third space must also leave Space 1's active tab intact
+  await bindings.createTaskSpace("space-3");
+
+  // Switch back to Space 1: tab 0 must still be active
+  bindings.useTaskSpace(1);
+  assert.deepEqual(
+    (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+    [
+      ["s1-tab0", true],
+      ["s1-tab1", false],
+    ],
+  );
+
+  // Background Target.createTarget in Space 1 preserves tab 0 as active
+  bindings.sendCDPMessage(
+    JSON.stringify({
+      id: 4,
+      method: "Target.createTarget",
+      params: { url: "https://one.test/bg", background: true },
+    }),
+  );
+  targets.push({ type: "page", targetId: "s1-bg", url: "https://one.test/bg" });
+  bindings.observeResponse({ id: 4, result: { targetId: "s1-bg" } });
+  assert.deepEqual(
+    (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+    [
+      ["s1-tab0", true],
+      ["s1-tab1", false],
+      ["s1-bg", false],
+    ],
+  );
+
+  // Closing Space 2 leaves Space 1's active tab unaffected
+  bindings.useTaskSpace(2);
+  await bindings.closeTaskSpace();
+  bindings.useTaskSpace(1);
+  assert.deepEqual(
+    (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+    [
+      ["s1-tab0", true],
+      ["s1-tab1", false],
+      ["s1-bg", false],
+    ],
+  );
+
+  // Closing Space 1's active tab falls back cleanly to the last remaining live tab
+  bindings.sendCDPMessage(
+    JSON.stringify({ id: 5, method: "Target.closeTarget", params: { targetId: "s1-tab0" } }),
+  );
+  const removedIdx = targets.findIndex((t) => t.targetId === "s1-tab0");
+  targets.splice(removedIdx, 1);
+  assert.deepEqual(
+    (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+    [
+      ["s1-tab1", false],
+      ["s1-bg", true],
+    ],
+  );
+});
+
+test("Target.targetDestroyed clears the active tab record for its owning space", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { TaskSpaceRegistry } = await import("../src/task-space-registry.mjs");
+
+  const dir = await mkdtemp(join(tmpdir(), "ego-win-destroy-"));
+  const prevState = process.env.EGO_BROWSER_STATE_DIR;
+  process.env.EGO_BROWSER_STATE_DIR = dir;
+  try {
+    const endpoint = "ws://127.0.0.1:9350/devtools/browser/destroy";
+    const targets = [
+      { type: "page", targetId: "tab-0", url: "https://one.test/0" },
+      { type: "page", targetId: "tab-1", url: "https://one.test/1" },
+    ];
+    const listeners = new Map();
+    const cdp = {
+      async call(method) {
+        if (method === "Target.getTargets") return { targetInfos: targets };
+        return {};
+      },
+      sendRaw() {},
+      on(method, handler) {
+        listeners.set(method, handler);
+      },
+      close() {},
+    };
+    const seed = new TaskSpaceRegistry(cdp, endpoint, { port: 9350 });
+    const space = await seed.add({ name: "destroy-test", tabTargetId: "tab-0" });
+    await seed.addTab(space.id, "tab-1");
+
+    const bindings = await WindowsBindings.create({
+      cdp,
+      endpoint,
+      cursor: null,
+      overlayEnabled: false,
+      statePort: 9350,
+    });
+    bindings.useTaskSpace(space.id);
+    bindings.sendCDPMessage(
+      JSON.stringify({ id: 1, method: "Target.activateTarget", params: { targetId: "tab-0" } }),
+    );
+    assert.deepEqual(
+      (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+      [
+        ["tab-0", true],
+        ["tab-1", false],
+      ],
+    );
+
+    targets.shift();
+    listeners.get("Target.targetDestroyed")({ targetId: "tab-0" });
+    assert.deepEqual(
+      (await bindings.listTabs()).tabs.map((tab) => [tab.targetId, tab.active]),
+      [["tab-1", true]],
+    );
+  } finally {
+    if (prevState === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
+    else process.env.EGO_BROWSER_STATE_DIR = prevState;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

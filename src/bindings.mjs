@@ -48,7 +48,7 @@ export class WindowsBindings {
   #selected = null;
   #cursor;
   #overlayEnabled;
-  #activeTargetId = null;
+  #activeTargetIds = new Map();
   #pendingTabCreates = new Map();
   #attributedTabs = new Map();
   #pendingWrites = new Set();
@@ -85,6 +85,9 @@ export class WindowsBindings {
     });
     cdp.on("Target.targetCreated", (params) => {
       bindings.#trackWrite(bindings.#onTargetCreated(params));
+    });
+    cdp.on("Target.targetDestroyed", (params) => {
+      bindings.#onTargetDestroyed(params);
     });
     cdp.onClose?.(() => {
       bindings.#settlePendingTabCreates();
@@ -135,8 +138,8 @@ export class WindowsBindings {
     const { targetInfos = [] } = await this.#cdp.call("Target.getTargets");
     const pages = targetInfos.filter((target) => target.type === "page");
     const scoped = await this.#tabsOwnedBy(space, pages);
-    const activeId = this.#activeTargetId;
-    const hasActive = activeId && scoped.some((target) => target.targetId === activeId);
+    const activeId = this.#activeTargetIds.get(space.id) ?? null;
+    const hasActive = activeId !== null && scoped.some((target) => target.targetId === activeId);
     return scoped.map((target, index) => ({
       index,
       targetId: target.targetId,
@@ -175,7 +178,7 @@ export class WindowsBindings {
       this.onSendCDPMessageError?.(blocked.error, blocked.error_code);
       return;
     }
-    this.#observeActivation(payload);
+    this.#observeActivation(payload, space.id);
     const rawCreateId = this.#observeTabRequest(payload);
     this.#cdp.sendRaw(payload);
     if (rawCreateId !== null && this.#cdp.closed) {
@@ -207,7 +210,11 @@ export class WindowsBindings {
     const pending = new Promise((done) => {
       resolve = done;
     });
-    this.#pendingTabCreates.set(message.id, { spaceId: this.#selected, resolve });
+    this.#pendingTabCreates.set(message.id, {
+      spaceId: this.#selected,
+      background: message.params?.background === true,
+      resolve,
+    });
     this.#trackWrite(pending);
     return message.id;
   }
@@ -253,11 +260,15 @@ export class WindowsBindings {
         if (!claimed.has(targetId)) targets.add(targetId);
       }
     }
+    for (const spaceId of [...this.#activeTargetIds.keys()]) {
+      if (!activeSpaceIds.has(spaceId)) this.#activeTargetIds.delete(spaceId);
+    }
     if (includeUnattributed) {
       for (const targetId of await this.#unattributedPages()) targets.add(targetId);
     }
     for (const targetId of targets) {
       await this.#cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+      this.#clearActiveTarget(targetId);
     }
     return targets.size;
   }
@@ -284,7 +295,17 @@ export class WindowsBindings {
     if (entry === undefined) return;
     this.#pendingTabCreates.delete(message.id);
     const targetId = message?.result?.targetId;
-    if (typeof targetId === "string") this.#assignTab(entry.spaceId, targetId);
+    if (typeof targetId === "string") {
+      this.#assignTab(entry.spaceId, targetId);
+      if (
+        !entry.background &&
+        entry.spaceId !== null &&
+        entry.spaceId !== undefined &&
+        !this.#activeTargetIds.has(entry.spaceId)
+      ) {
+        this.#activeTargetIds.set(entry.spaceId, targetId);
+      }
+    }
     entry.resolve();
   }
 
@@ -359,7 +380,18 @@ export class WindowsBindings {
     return pages.filter((target) => owned.has(target.targetId));
   }
 
-  #observeActivation(payload) {
+  #clearActiveTarget(targetId) {
+    if (typeof targetId !== "string") return;
+    for (const [spaceId, activeId] of this.#activeTargetIds) {
+      if (activeId === targetId) this.#activeTargetIds.delete(spaceId);
+    }
+  }
+
+  #onTargetDestroyed(params) {
+    this.#clearActiveTarget(params?.targetId);
+  }
+
+  #observeActivation(payload, spaceId) {
     let message;
     try {
       message = JSON.parse(String(payload));
@@ -372,14 +404,23 @@ export class WindowsBindings {
       if (process.env.EGO_WIN_DEBUG) {
         process.stderr.write(`[ego-win] activate ${params.targetId}\n`);
       }
-      this.#activeTargetId = params.targetId;
+      const ownerSpaceId = this.#findAttributedOwner(params.targetId) ?? spaceId;
+      if (ownerSpaceId !== null && ownerSpaceId !== undefined) {
+        this.#activeTargetIds.set(ownerSpaceId, params.targetId);
+      }
+      return;
+    }
+    if (method === "Target.closeTarget" && typeof params.targetId === "string") {
+      this.#clearActiveTarget(params.targetId);
       return;
     }
     if (method === "Target.createTarget" && params.background !== true) {
       if (process.env.EGO_WIN_DEBUG) {
         process.stderr.write(`[ego-win] createTarget ${params.url}\n`);
       }
-      this.#activeTargetId = null;
+      if (spaceId !== null && spaceId !== undefined) {
+        this.#activeTargetIds.delete(spaceId);
+      }
     }
   }
 
@@ -417,6 +458,7 @@ export class WindowsBindings {
   async #dropUnclaimedPages() {
     for (const targetId of await this.#unattributedPages()) {
       await this.#cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+      this.#clearActiveTarget(targetId);
     }
   }
 
@@ -444,7 +486,7 @@ export class WindowsBindings {
       this.#attributedTabs.set(space.id, new Set([targetId]));
       await this.#registry.update(space.id, { tabTargetIds: [targetId] });
       this.#selected = space.id;
-      this.#activeTargetId = targetId;
+      this.#activeTargetIds.set(space.id, targetId);
       if (this.#overlayEnabled) await this.#cursor?.watch(targetId);
       return { id: space.id, taskId: space.name, name: space.name };
     })();
@@ -495,6 +537,7 @@ export class WindowsBindings {
       this.#cursor?.invalidate(targetId);
     }
     this.#attributedTabs.delete(space.id);
+    this.#activeTargetIds.delete(space.id);
     await this.#registry.remove(space.id);
     this.#selected = null;
     return `${space.id} task space closed.`;
@@ -580,7 +623,7 @@ export class WindowsBindings {
     const op = this.#requireAgentSpace(async (space) => {
       const { targetId } = await this.#cdp.call("Target.createTarget", { url });
       const persisted = this.#assignTab(space.id, targetId);
-      this.#activeTargetId = targetId;
+      this.#activeTargetIds.set(space.id, targetId);
       if (this.#overlayEnabled) await this.#cursor?.watch(targetId);
       await persisted;
       return { targetId, url, active: true };
