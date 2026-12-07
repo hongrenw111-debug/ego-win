@@ -405,3 +405,62 @@ export async function disposeEgoSdk() {}
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("--help, unknown flags, positional args, and empty stdin exit without spawning Chrome", async () => {
+  const port = await unusedPort();
+  const dir = await mkdtemp(join(tmpdir(), "ego-win-cli-help-"));
+  const env = {
+    ...process.env,
+    EGO_WIN_PORT: String(port),
+    EGO_WIN_DATA_DIR: dir,
+    EGO_WIN_PROFILE_DIR: join(dir, "profile"),
+    EGO_BROWSER_STATE_DIR: join(dir, "state"),
+    EGO_WIN_CHROME: join(dir, "must-not-be-spawned.exe"),
+  };
+  try {
+    for (const flag of ["--help", "-h"]) {
+      const res = spawnSync(process.execPath, [join(root, "bin", "ego-browser.mjs"), flag], {
+        input: "",
+        encoding: "utf8",
+        env,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stdout, /Usage:/);
+    }
+
+    const unknown = spawnSync(
+      process.execPath,
+      [join(root, "bin", "ego-browser.mjs"), "--not-a-flag"],
+      { input: "console.log(1)", encoding: "utf8", env },
+    );
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /unknown option: --not-a-flag/);
+    assert.match(unknown.stderr, /Usage:/);
+
+    const positional = spawnSync(
+      process.execPath,
+      [join(root, "bin", "ego-browser.mjs"), "script.mjs"],
+      { input: "", encoding: "utf8", env },
+    );
+    assert.equal(positional.status, 2);
+    assert.match(positional.stderr, /unexpected argument: script\.mjs/);
+    assert.match(positional.stderr, /Usage:/);
+
+    const emptyStdin = spawnSync(process.execPath, [join(root, "bin", "ego-browser.mjs")], {
+      input: "   \n",
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(emptyStdin.status, 2);
+    assert.match(emptyStdin.stderr, /Usage:/);
+
+    const status = spawnSync(process.execPath, [join(root, "bin", "ego-browser.mjs"), "--status"], {
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(status.status, 0, status.stderr);
+    assert.deepEqual(JSON.parse(status.stdout), { running: false });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

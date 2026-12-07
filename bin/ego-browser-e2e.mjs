@@ -4,8 +4,13 @@ import { pathToFileURL } from "node:url";
 import { pinBrowserIdentity } from "../src/host-identity.mjs";
 import { WindowsBindings } from "../src/bindings.mjs";
 import { connectCdp } from "../src/transport.mjs";
-import { createCursor } from "../src/cursor.mjs";
-import { defaultPorts, ensureBrowser, findLiveEndpoint } from "../src/chrome.mjs";
+import { createCursor, isCursorOverlayEnabled } from "../src/cursor.mjs";
+import {
+  defaultPorts,
+  ensureBrowser,
+  findLiveEndpoint,
+  headlessDefault,
+} from "../src/chrome.mjs";
 
 function parsePositiveMs(raw, fallback) {
   const value = Number(raw);
@@ -53,15 +58,16 @@ async function main() {
       holder.bindings?.onSendCDPMessageError?.(message, code),
     onResponse: (message) => holder.bindings?.observeResponse?.(message),
   });
+  const headless = endpoint.headless ?? headlessDefault();
   const cursor = createCursor({
     cdp,
-    isEnabled: () => process.env.EGO_WIN_CURSOR !== "0",
+    isEnabled: () => isCursorOverlayEnabled({ headless }),
   });
   const bindings = await WindowsBindings.create({
     cdp,
     endpoint: endpoint.wsUrl,
     cursor,
-    overlayEnabled: process.env.EGO_WIN_CURSOR !== "0",
+    overlayEnabled: isCursorOverlayEnabled({ headless }),
     sweepUnclaimed: true,
     statePort: endpoint.port,
   });
@@ -94,6 +100,7 @@ async function main() {
     } finally {
       clearTimeout(cleanupTimer);
     }
+    await cursor.invalidate().catch(() => {});
     await sdk.disposeEgoSdk?.(globalThis).catch(() => {});
     cdp.close();
   }

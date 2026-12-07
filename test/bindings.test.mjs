@@ -1322,3 +1322,117 @@ test("Target.targetDestroyed clears the active tab record for its owning space",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("cross-process handOff is immediately enforced on an already-initialized WindowsBindings instance", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const dir = await mkdtemp(join(tmpdir(), "ego-win-xproc-handoff-"));
+  const prevState = process.env.EGO_BROWSER_STATE_DIR;
+  process.env.EGO_BROWSER_STATE_DIR = dir;
+  try {
+    const endpoint = "ws://127.0.0.1:9351/devtools/browser/xproc";
+    const targets = [{ type: "page", targetId: "tab-new", url: "https://example.test" }];
+    const makeCdp = () => {
+      const cdp = fakeCdp({ targets });
+      cdp.transport.on = () => () => {};
+      return cdp;
+    };
+
+    const cdpA = makeCdp();
+    const procA = await WindowsBindings.create({
+      cdp: cdpA.transport,
+      endpoint,
+      cursor: null,
+      overlayEnabled: false,
+      statePort: 9351,
+    });
+    const space = await procA.createTaskSpace("xproc-space");
+
+    const cdpB = makeCdp();
+    const procB = await WindowsBindings.create({
+      cdp: cdpB.transport,
+      endpoint,
+      cursor: null,
+      overlayEnabled: false,
+      statePort: 9351,
+    });
+    await procB.useTaskSpace(space.id);
+    assert.equal((await procB.listTabs()).tabs.length, 1);
+
+    await procA.handOffTaskSpace();
+
+    const listRes = await procB.listTabs();
+    assert.equal(listRes.error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+
+    const cdpErrors = [];
+    procB.onSendCDPMessageError = (message, code) => cdpErrors.push({ message, code });
+    procB.sendCDPMessage(JSON.stringify({ id: 1, method: "Runtime.enable" }));
+    assert.equal(cdpB.sent.length, 0);
+    assert.deepEqual(cdpErrors, [
+      { message: "manual_takeover", code: "EGO_TASK_SPACE_USER_IN_CONTROL" },
+    ]);
+  } finally {
+    if (prevState === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
+    else process.env.EGO_BROWSER_STATE_DIR = prevState;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cold-start exit without mutating registry does not kill tabs opened by a concurrent sibling process", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const dir = await mkdtemp(join(tmpdir(), "ego-win-cold-exit-"));
+  const prevState = process.env.EGO_BROWSER_STATE_DIR;
+  process.env.EGO_BROWSER_STATE_DIR = dir;
+  try {
+    const endpoint = "ws://127.0.0.1:9352/devtools/browser/cold-exit";
+    const targets = [{ type: "page", targetId: "tab-boot", url: "about:blank" }];
+    const closed = [];
+    const makeTransport = () => ({
+      async call(method, params) {
+        if (method === "Target.getTargets") return { targetInfos: targets };
+        if (method === "Target.createTarget") {
+          targets.push({ type: "page", targetId: "tab-sibling", url: params.url || "about:blank" });
+          return { targetId: "tab-sibling" };
+        }
+        if (method === "Target.closeTarget") closed.push(params.targetId);
+        return {};
+      },
+      sendRaw() {},
+      on() {
+        return () => {};
+      },
+      close() {},
+    });
+
+    const coldStarter = await WindowsBindings.create({
+      cdp: makeTransport(),
+      endpoint,
+      cursor: null,
+      overlayEnabled: false,
+      sweepUnclaimed: true,
+      statePort: 9352,
+    });
+
+    const sibling = await WindowsBindings.create({
+      cdp: makeTransport(),
+      endpoint,
+      cursor: null,
+      overlayEnabled: false,
+      sweepUnclaimed: false,
+      statePort: 9352,
+    });
+    await sibling.createTaskSpace("sibling-space");
+
+    await coldStarter.closeOwnedTabs({ includeUnattributed: true });
+    assert.deepEqual(closed, ["tab-boot"]);
+  } finally {
+    if (prevState === undefined) delete process.env.EGO_BROWSER_STATE_DIR;
+    else process.env.EGO_BROWSER_STATE_DIR = prevState;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -399,8 +399,30 @@ upstream Ego Lite SDK on Windows.
   `NotAllowedError` and `Input.dispatchKeyEvent` with `commands: ["paste"]`
   inserts nothing in headless Chromium even when clipboard permissions are
   granted. Workaround: use `page.keyboard.insertText()`.
-- **Open browser limit: automated downloads.** Chrome refuses explicit
-  `downloadPath` values (`canceled`) and reports `completed` without writing
-  files when no path is given in automated sessions. Workaround: fetch bytes via
+- **Historical browser limit: Chromium 155 downloads (passes on Chrome 158+).**
+  Earlier Chrome 155 builds refused explicit `downloadPath` values (`canceled`)
+  and reported `completed` without writing files when no path was given.
+  Automated downloads pass on Chrome 158+. Fetching bytes directly via
   `page.fetch(url, { saveAs })`, Node `fetch()`, or in-page `evaluate()`
-  `arrayBuffer()` transfer.
+  `arrayBuffer()` remains available when bypassing browser download flows.
+
+## Known boundaries
+
+- **Single-process active-tab tracking per space:** CDP exposes no foreground-tab
+  query, so `WindowsBindings` tracks active tabs per space in memory within each
+  process rather than syncing active-tab focus across separate processes.
+- **Independent parallel agents:** Although simultaneous cold starts on one port
+  serialize via an atomic launch lock and `TaskSpaceRegistry` re-reads from disk
+  on read operations, independent parallel agents should still use separate
+  `EGO_WIN_PORT` and `EGO_WIN_PROFILE_DIR` values for full cookie and session
+  isolation.
+- **Nested multi-level OOPIFs:** Top-level documents, same-process frames, and
+  direct cross-process iframes (OOPIFs) are captured in snapshots; nested
+  multi-level OOPIFs (an OOPIF hosted inside another OOPIF) are not yet flattened
+  into top-level snapshots.
+- **Single profile per instance:** `listProfiles()` returns `Default` only; CDP
+  cannot switch Chrome profiles on a running instance.
+- **In-page cursor overlay:** Disabled by default in headless mode
+  (`EGO_WIN_CURSOR=1` to enable) and enabled by default in headed mode
+  (`EGO_WIN_CURSOR=0` to disable), with `aria-hidden="true"` on
+  `#__ego_win_overlay` so action badges never pollute accessibility snapshots.

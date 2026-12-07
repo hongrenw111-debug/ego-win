@@ -7,6 +7,7 @@ const INSTALL_SCRIPT = `
 
   const overlay = document.createElement("div");
   overlay.id = "${OVERLAY_ID}";
+  overlay.setAttribute("aria-hidden", "true");
   overlay.style.cssText =
     "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
 
@@ -56,15 +57,46 @@ const INSTALL_SCRIPT = `
 })();
 `;
 
+export function isCursorOverlayEnabled({
+  headless = process.env.EGO_WIN_HEADED !== "1",
+  env = process.env,
+} = {}) {
+  if (env.EGO_WIN_CURSOR === "0") return false;
+  if (env.EGO_WIN_CURSOR === "1") return true;
+  return !headless;
+}
+
 export function createCursor({ cdp, isEnabled = () => true }) {
   const watched = new Map();
+  const attaching = new Map();
+
+  function detach(sessionId) {
+    if (!sessionId) return Promise.resolve();
+    return cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
 
   async function attach(targetId) {
     if (!targetId) return null;
     if (watched.has(targetId)) return watched.get(targetId);
-    const sessionId = await cdp.attach(targetId);
-    watched.set(targetId, sessionId);
-    return sessionId;
+    if (attaching.has(targetId)) return attaching.get(targetId).promise;
+    const entry = { cancelled: false, promise: null };
+    entry.promise = cdp
+      .attach(targetId)
+      .then(async (sessionId) => {
+        if (attaching.get(targetId) === entry) attaching.delete(targetId);
+        if (entry.cancelled) {
+          await detach(sessionId);
+          return null;
+        }
+        watched.set(targetId, sessionId);
+        return sessionId;
+      })
+      .catch((error) => {
+        if (attaching.get(targetId) === entry) attaching.delete(targetId);
+        throw error;
+      });
+    attaching.set(targetId, entry);
+    return entry.promise;
   }
 
   async function evaluate(targetId, expression) {
@@ -106,8 +138,21 @@ export function createCursor({ cdp, isEnabled = () => true }) {
       ).catch(() => {});
     },
     invalidate(targetId) {
-      if (targetId) watched.delete(targetId);
-      else watched.clear();
+      if (targetId) {
+        const pending = attaching.get(targetId);
+        if (pending) {
+          pending.cancelled = true;
+          attaching.delete(targetId);
+        }
+        const sessionId = watched.get(targetId);
+        watched.delete(targetId);
+        return detach(sessionId);
+      }
+      for (const pending of attaching.values()) pending.cancelled = true;
+      attaching.clear();
+      const sessions = [...watched.values()];
+      watched.clear();
+      return Promise.all(sessions.map((sessionId) => detach(sessionId))).then(() => {});
     },
   };
 }

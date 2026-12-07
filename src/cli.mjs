@@ -4,8 +4,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { pinBrowserIdentity } from "./host-identity.mjs";
 import { WindowsBindings } from "./bindings.mjs";
 import { connectCdp } from "./transport.mjs";
-import { createCursor } from "./cursor.mjs";
-import { defaultPorts, ensureBrowser, findLiveEndpoint } from "./chrome.mjs";
+import { createCursor, isCursorOverlayEnabled } from "./cursor.mjs";
+import { defaultPorts, ensureBrowser, findLiveEndpoint, headlessDefault } from "./chrome.mjs";
 import { clearOwnedBrowser, isOwned, readOwnedBrowser } from "./ownership.mjs";
 import { parsePort } from "./paths.mjs";
 import {
@@ -125,20 +125,90 @@ async function warnAboutForeignTabs(endpoint) {
   } catch {}
 }
 
-export async function main(argv = process.argv.slice(2)) {
+const CLI_USAGE = `Usage:
+  ego-win [--connect <port|url>] < script.mjs
+  ego-win [--connect <port|url>] --status
+  ego-win [--connect <port|url>] --stop
+  ego-win secret <set|list|check|remove> ...
+  ego-win --help
+
+Reads a JavaScript browser script from stdin and runs it against Chromium
+(default debugging port 9333, or EGO_WIN_PORT / --connect).`;
+
+function parseCliArgs(argv) {
+  let mode = "run";
+  let connectPort = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--help" || token === "-h") {
+      return { mode: "help", connectPort: null, error: null };
+    }
+    if (token === "--status") {
+      if (mode === "stop") {
+        return { mode: null, connectPort: null, error: "cannot combine --status and --stop" };
+      }
+      mode = "status";
+      continue;
+    }
+    if (token === "--stop") {
+      if (mode === "status") {
+        return { mode: null, connectPort: null, error: "cannot combine --status and --stop" };
+      }
+      mode = "stop";
+      continue;
+    }
+    if (
+      token === "--connect" ||
+      token === "-c" ||
+      token.startsWith("--connect=") ||
+      token.startsWith("-c=")
+    ) {
+      const value = token.startsWith("--connect=")
+        ? token.slice("--connect=".length)
+        : token.startsWith("-c=")
+          ? token.slice("-c=".length)
+          : argv[++i];
+      if (!value || value.startsWith("-")) {
+        throw userError("--connect requires a port or URL");
+      }
+      connectPort = parseConnectPort(value);
+      continue;
+    }
+    if (token.startsWith("-")) {
+      return { mode: null, connectPort: null, error: `unknown option: ${token}` };
+    }
+    return {
+      mode: null,
+      connectPort: null,
+      error: `unexpected argument: ${token} (pass scripts on stdin)`,
+    };
+  }
+  return { mode, connectPort, error: null };
+}
+
+export async function main(argv = process.argv.slice(2), { stdin = process.stdin } = {}) {
   if (argv[0] === "secret") return await secretCommand(argv.slice(1));
 
-  const connectPort = extractConnectPort(argv);
-  const targetPorts = connectPort !== null ? [connectPort] : defaultPorts();
+  const parsed = parseCliArgs(argv);
+  if (parsed.error) {
+    process.stderr.write(`${parsed.error}\n\n${CLI_USAGE}\n`);
+    return 2;
+  }
+  if (parsed.mode === "help") {
+    process.stdout.write(`${CLI_USAGE}\n`);
+    return 0;
+  }
 
-  if (argv.includes("--status")) {
+  const targetPorts = parsed.connectPort !== null ? [parsed.connectPort] : defaultPorts();
+
+  if (parsed.mode === "status") {
     const endpoint = await findLiveEndpoint(targetPorts);
     process.stdout.write(
       `${JSON.stringify(endpoint || { running: false }, null, 2)}\n`,
     );
     return 0;
   }
-  if (argv.includes("--stop")) {
+  if (parsed.mode === "stop") {
     const endpoint = await findLiveEndpoint(targetPorts);
     if (!endpoint) {
       process.stdout.write("no ego-win browser is running\n");
@@ -160,6 +230,12 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  const code = await readAll(stdin);
+  if (!code.trim()) {
+    process.stderr.write(`no script provided on stdin\n\n${CLI_USAGE}\n`);
+    return 2;
+  }
+
   const endpoint = await resolveEndpoint(argv);
   const holder = { bindings: null };
   const cdp = await connectCdp(endpoint.wsUrl, {
@@ -168,15 +244,16 @@ export async function main(argv = process.argv.slice(2)) {
       holder.bindings?.onSendCDPMessageError?.(message, code),
     onResponse: (message) => holder.bindings?.observeResponse?.(message),
   });
+  const headless = endpoint.headless ?? headlessDefault();
   const cursor = createCursor({
     cdp,
-    isEnabled: () => process.env.EGO_WIN_CURSOR !== "0",
+    isEnabled: () => isCursorOverlayEnabled({ headless }),
   });
   const bindings = await WindowsBindings.create({
     cdp,
     endpoint: endpoint.wsUrl,
     cursor,
-    overlayEnabled: process.env.EGO_WIN_CURSOR !== "0",
+    overlayEnabled: isCursorOverlayEnabled({ headless }),
     sweepUnclaimed: endpoint.started === true,
     statePort: endpoint.port,
   });
@@ -204,7 +281,6 @@ export async function main(argv = process.argv.slice(2)) {
   };
   await pinBrowserIdentity(cdp);
 
-  const code = await readAll(process.stdin);
   const sdk = await import(pathToFileURL(sdkPath()).href);
   sdk.installEgoSdk(globalThis);
   try {
@@ -226,6 +302,7 @@ export async function main(argv = process.argv.slice(2)) {
     } finally {
       clearTimeout(cleanupTimer);
     }
+    await cursor.invalidate().catch(() => {});
     await sdk.disposeEgoSdk?.(globalThis).catch(() => {});
     cdp.close();
   }

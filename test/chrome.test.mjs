@@ -323,3 +323,55 @@ test("ensureBrowser records ownership under requested port rather than unrelated
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("concurrent ensureBrowser calls on the same cold port serialize launch via file lock", async (t) => {
+  const browser = findBrowserBinary();
+  if (!browser) {
+    t.skip("no Chromium binary installed");
+    return;
+  }
+  const { connectCdp } = await import("../src/transport.mjs");
+  const dir = await mkdtemp(join(tmpdir(), "ego-win-chrome-lock-"));
+  const port = await unusedPort();
+  let results = [];
+  try {
+    await withEnv(
+      {
+        EGO_WIN_CHROME: undefined,
+        EGO_WIN_DATA_DIR: dir,
+        EGO_BROWSER_STATE_DIR: join(dir, "state"),
+        EGO_WIN_PROFILE_DIR: join(dir, "profile"),
+        EGO_WIN_PORT: String(port),
+      },
+      async () => {
+        results = await Promise.all([
+          ensureBrowser({ port, headless: true }),
+          ensureBrowser({ port, headless: true }),
+        ]);
+        const startedCount = results.filter((r) => r.started === true).length;
+        const attachedCount = results.filter((r) => r.started === false).length;
+        assert.equal(startedCount, 1);
+        assert.equal(attachedCount, 1);
+        assert.equal(results[0].wsUrl, results[1].wsUrl);
+      },
+    );
+  } finally {
+    const wsUrl = results.find((r) => r?.wsUrl)?.wsUrl;
+    if (wsUrl) {
+      const cdp = await connectCdp(wsUrl).catch(() => null);
+      if (cdp) {
+        await cdp.call("Browser.close").catch(() => {});
+        cdp.close();
+      }
+    }
+    for (const r of results) {
+      if (r?.pid) {
+        try {
+          process.kill(r.pid);
+        } catch {}
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+  }
+});

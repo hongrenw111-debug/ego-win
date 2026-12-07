@@ -77,6 +77,7 @@ different name.
 ## Commands
 
 - `ego-win` (or `node bin/ego-browser.mjs`) reads a script from stdin and runs it.
+- `--help` / `-h` prints CLI usage without launching a browser.
 - `--status` prints the connected browser endpoint as JSON.
 - `--stop` closes the browser ego-win started (refuses to stop a foreign browser).
 - `--connect <port|url>` targets a specific debugging port or URL (also honored
@@ -90,7 +91,9 @@ different name.
 - `EGO_WIN_DATA_DIR` state, vault, and profile root, default `%LOCALAPPDATA%\ego-win`.
 - `EGO_WIN_PROFILE_DIR` browser profile directory, default under `EGO_WIN_DATA_DIR`.
 - `EGO_WIN_HEADED=1` shows the browser window. Headless is the default.
-- `EGO_WIN_CURSOR=0` disables the in-page agent cursor.
+- `EGO_WIN_CURSOR` controls the in-page agent cursor overlay (`aria-hidden="true"`):
+  disabled by default in headless mode (`EGO_WIN_CURSOR=1` enables it) and enabled
+  by default in headed mode (`EGO_WIN_CURSOR=0` disables it).
 - `EGO_WIN_SDK` path to an alternate SDK bundle, default `vendor/sdk/index.js`.
 - `EGO_WIN_CHROME` path to a specific browser binary.
 - `EGO_WIN_DEBUG=1` logs tab and task-space resolution to stderr.
@@ -105,8 +108,9 @@ npm run e2e           # upstream real-browser suite against this port
 ```
 
 `npm run e2e` runs the upstream real-browser suite against this binding layer.
-Two browser-level limitations on Windows (headless clipboard paste and Chromium
-download directory refusal) are documented with measurements in
+Automated downloads pass on Chrome 158+ (older Chrome 155 builds refused explicit
+download directories); headless clipboard paste (`page.keyboard.paste`) remains
+the known browser-level limitation, documented with measurements in
 [docs/windows-pitfalls.md](docs/windows-pitfalls.md).
 
 `npm run combo` runs 16 real-browser integration scenarios where features meet:
@@ -122,10 +126,23 @@ one CDP WebSocket, and a locked JSON task-space registry on disk.
 
 Task spaces share one browser profile and isolate tabs by exact attribution
 (matching `Target.createTarget` responses and popup `openerId` chains), so
-persistent logins survive browser restarts. When two agents need separate cookie
-jars on the same site, run each with its own `EGO_WIN_PORT` and
-`EGO_WIN_PROFILE_DIR`; state files isolate automatically under
-`state/port-<port>/`.
+persistent logins survive browser restarts. Registry reads refresh from disk and
+cold-start browser launches serialize via an atomic file lock.
+
+### Boundaries
+
+- **Single-process active-tab tracking per space:** CDP exposes no foreground-tab
+  query, so active-tab state is tracked per space in memory from the current
+  process's `Target.activateTarget` and foreground `Target.createTarget` calls.
+- **Isolated port and profile for independent parallel agents:** give each
+  independent parallel agent its own `EGO_WIN_PORT` and `EGO_WIN_PROFILE_DIR` so
+  cookies, tabs, and state files (`state/port-<port>/`) stay completely isolated.
+- **Frame snapshot depth:** snapshots capture top-level documents, same-process
+  frames, and direct cross-process iframes (OOPIFs), but nested multi-level
+  OOPIFs (an OOPIF inside another OOPIF) are not yet flattened into top-level
+  snapshots.
+- **Single profile per running browser:** `listProfiles()` returns `Default`
+  only; CDP cannot switch Chrome profiles at runtime.
 
 See [docs/architecture.md](docs/architecture.md) for the contract between the
 SDK and native bindings, and [docs/windows-pitfalls.md](docs/windows-pitfalls.md)

@@ -3,7 +3,14 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
-import { findBinaryOverride, parsePort, resolveDataDir, resolveProfileDir } from "./paths.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
+import {
+  findBinaryOverride,
+  parsePort,
+  resolveDataDir,
+  resolveProfileDir,
+  stateDir,
+} from "./paths.mjs";
 import { recordOwnedBrowser } from "./ownership.mjs";
 
 function candidates() {
@@ -93,6 +100,20 @@ export async function ensureBrowser({ port = 9333, headless } = {}) {
   const live = await probeEndpoint(validPort);
   if (live) return { ...live, started: false };
 
+  const release = await acquireFileLock(join(stateDir(validPort), "browser-launch"), {
+    timeoutMs: 30000,
+    staleMs: 35000,
+  });
+  try {
+    const liveAfterLock = await probeEndpoint(validPort);
+    if (liveAfterLock) return { ...liveAfterLock, started: false };
+    return await launchBrowser(validPort, headless);
+  } finally {
+    await release();
+  }
+}
+
+async function launchBrowser(validPort, headless) {
   const binary = findBrowserBinary();
   if (!binary) {
     throw new Error("no compatible Chromium browser (Chrome/Edge/Brave) found");

@@ -42,7 +42,22 @@ Two halves, one seam. `docs/architecture.md` holds the full description.
 - Task-space registry lives at `%LOCALAPPDATA%\ego-win\state\task-spaces.json`
   (or `state/port-<port>/task-spaces.json` when `EGO_WIN_PORT` or `--connect`
   is set), keyed to the CDP endpoint, loaded lazily (the upstream E2E harness
-  redirects `EGO_BROWSER_STATE_DIR` from inside the script it runs).
+  redirects `EGO_BROWSER_STATE_DIR` from inside the script it runs), and
+  re-read from disk on read operations so concurrent processes observe
+  `handOff`, `complete`, `close`, and newly created spaces/tabs immediately.
+- Cold-start `ensureBrowser()` serializes on a port-scoped atomic launch lock.
+- In-page cursor overlay is disabled by default in headless mode
+  (`EGO_WIN_CURSOR=1` opts in; enabled by default in headed mode unless
+  `EGO_WIN_CURSOR=0`) and sets `aria-hidden="true"` on `#__ego_win_overlay`.
+- Known boundaries:
+  - Active-tab tracking is per-space within a single process (CDP has no
+    foreground-tab query).
+  - Independent parallel agents should use isolated `EGO_WIN_PORT` and
+    `EGO_WIN_PROFILE_DIR`.
+  - Nested multi-level OOPIFs (an OOPIF inside another OOPIF) are not yet
+    flattened into top-level snapshots.
+  - `listProfiles()` returns `Default` only (CDP cannot switch profiles at
+    runtime).
 
 ## 验证
 
@@ -201,33 +216,15 @@ Two halves, one seam. `docs/architecture.md` holds the full description.
   `{ ok, status, statusText, url, headers, body }`（实测 404/500 的 status 完整保留）；
   它走页面内 `window.fetch`，受 CORS 约束，跨域且无 CORS 头时改用 Node 的 `fetch`。
 
-- **Chrome 155 拒绝显式下载目录，且报告 completed 却不落盘（未修，根因已测到底）。**
-  实测矩阵（同一浏览器、同一页面、可信点击与脚本点击都试过）：
+- **Chrome 155 曾拒绝显式下载目录（Chrome 158+ 已恢复通过）。**
+  早期在 Chrome 155 上实测自动化下载时，`Page.setDownloadBehavior` /
+  `Browser.setDownloadBehavior` 指定 `downloadPath` 会返回 `canceled`，不指定路径则报
+  `completed` 却不落盘。升级到 Chrome 158 后自动化下载用例已实测通过；旧版 Chromium 行为
+  留档备查。
 
-  | 配置 | 下载状态 | 目标目录有文件 |
-  |---|---|---|
-  | `Page.setDownloadBehavior { behavior: allow, downloadPath }` | `canceled` | 否 |
-  | `Browser.setDownloadBehavior { behavior: allow, downloadPath, eventsEnabled }` | `canceled` | 否 |
-  | `Browser.setDownloadBehavior { behavior: allowAndName, downloadPath }` | `canceled` | 否 |
-  | 不指定路径 | `completed` | 否（`~/Downloads` 无新增） |
-  | 去掉 `--enable-automation` 重测 | 仍 `canceled` | 否 |
-  | 有头模式（`EGO_WIN_HEADED=1`）重测 | 仍 `canceled` | 否 |
-
-  唯一例外：早前一次「不指定路径」的运行**真的落盘**了，`~/Downloads` 里留下了
-  `ego-first-download (34).txt` 等文件。也就是说 SDK 的下载逻辑本身是对的，问题在于
-  这个 Chrome 版本在自动化会话里不接受指定目录，且后续几次连默认目录也不写。
-
-  SDK 依赖文件落盘才能完成下载（`download.path()` 等 `#completion`，完成判定靠扫临时目录或
-  `Page.downloadProgress` 的 `completed`），所以并发下载用例表现为 45 秒超时、零输出。
-
-  修法方向（未实施）：绑定层在收到 `Page.setDownloadBehavior` 时忽略 `downloadPath`，改用不指定
-  路径的默认行为，并让 SDK 从真实落盘位置取文件；或在 `Page.downloadWillBegin` 时自行接管响应流
-  写入临时目录。两条都需要先确认本机 Chrome 在默认路径下稳定落盘。
-
-  **替代方案（已实测，写进 skill）**：不靠浏览器下载，改用取字节。三种方式产出的文件 SHA256
-  完全一致：同源用 `page.fetch(url, { saveAs })`；跨域公开资源用 Node 的 `fetch`；需要页面登录态
-  的跨域资源则先在页面里 `goto` 该 URL，再在 `evaluate` 里读 `arrayBuffer()` 转 base64 写回。
-  实测跨域真实 PDF（13264 字节、`%PDF-` 开头）两条路径都成功。
+  **字节直取替代方案（仍然适用）**：如需绕过浏览器下载流，可用三种 SHA-256 一致的方式取字节：
+  同源用 `page.fetch(url, { saveAs })`；跨域公开资源用 Node 的 `fetch`；需要页面登录态的
+  跨域资源先 `goto` 该 URL，再在 `evaluate` 里读 `arrayBuffer()` 转 base64 写回。
 
 - **headless 下浏览器读不到系统剪贴板。** `page.keyboard.paste` 依赖浏览器读取
   系统剪贴板，本配置下 `navigator.clipboard.readText()` 与 `writeText()` 都返回

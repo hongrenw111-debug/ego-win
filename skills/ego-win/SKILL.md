@@ -128,12 +128,10 @@ or overwrite each other's browser ownership record.
 
 ## Saving files
 
-`page.waitForEvent("download")` does not work in this browser. Chrome refuses an
-explicit download directory for an automated session, and a download with no
-directory reports completion without writing a file.
-
-Fetch the bytes instead. Three approaches verified to produce identical SHA-256
-output:
+Automated downloads (`page.waitForEvent("download")`) pass on Chrome 158+
+(older Chrome 155 builds refused explicit download directories). When you want
+to fetch bytes directly without triggering the browser download manager, three
+approaches produce identical SHA-256 output:
 
 ```js
 // Same origin: fetch inside the page with page cookies and CORS rules.
@@ -239,7 +237,9 @@ handoff checks in their own round and write diagnostics to `process.stderr`.
   `state/port-<port>/`.
 - `EGO_WIN_DATA_DIR` state, vault, and profile root (default `%LOCALAPPDATA%\ego-win`).
 - `EGO_WIN_PROFILE_DIR` browser profile directory (default under `EGO_WIN_DATA_DIR`).
-- `EGO_WIN_CURSOR=0` disables the in-page agent cursor.
+- `EGO_WIN_CURSOR` controls the in-page agent cursor overlay (`aria-hidden="true"`):
+  disabled by default in headless mode (`EGO_WIN_CURSOR=1` to enable) and enabled
+  by default in headed mode (`EGO_WIN_CURSOR=0` to disable).
 - `EGO_WIN_DEBUG=1` logs tab and task-space resolution to stderr.
 - `EGO_WIN_SDK` path to an alternate SDK bundle.
 - `EGO_WIN_CHROME` path to a specific Chromium binary.
@@ -249,8 +249,14 @@ handoff checks in their own round and write diagnostics to `process.stderr`.
 - **Spaces share one profile.** All spaces inside one browser instance see the
   same cookies. The profile is ego-win's own, separate from the user's daily
   browser.
-- **One browser profile per instance.** `listProfiles()` reports the single
-  profile the running browser uses; CDP cannot switch profiles at runtime.
+- **Single-process active-tab tracking per space.** Active-tab focus is tracked
+  in memory per process; give independent parallel agents their own
+  `EGO_WIN_PORT` and `EGO_WIN_PROFILE_DIR`.
+- **Nested multi-level OOPIFs.** Same-process frames and direct cross-process
+  iframes (OOPIFs) are captured in snapshots; nested multi-level OOPIFs are not
+  yet flattened into top-level snapshots.
+- **One browser profile per instance.** `listProfiles()` returns `Default` only;
+  CDP cannot switch profiles at runtime.
 - **No clipboard paste in headless.** `page.keyboard.paste()` cannot read the
   system clipboard in headless mode. Use `page.keyboard.insertText(text)`.
 - **No in-browser Spaces UI.** Task spaces exist as attributed tab sets in a

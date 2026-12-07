@@ -1,14 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, readFileSync } from "node:fs";
 import { acquireFileLock, atomicWriteFile, readFileAtomic } from "./file-lock.mjs";
 import { taskSpaceFile } from "./paths.mjs";
 
 const AGENT = "agent";
+const RETRYABLE_SYNC_READ_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 export class TaskSpaceRegistry {
   #cdp;
   #endpoint;
   #port;
   #doc = null;
+  #loadedFile = null;
   #loading = null;
+  #loadingFile = null;
+  #lockContext = new AsyncLocalStorage();
 
   constructor(cdp, endpoint, { port } = {}) {
     this.#cdp = cdp;
@@ -20,30 +26,18 @@ export class TaskSpaceRegistry {
     return taskSpaceFile(this.#port);
   }
 
-  async #load() {
-    if (this.#doc) return;
-    if (!this.#loading) {
-      this.#loading = this.#loadOnce().finally(() => {
-        this.#loading = null;
-      });
-    }
-    await this.#loading;
+  #emptyDocument() {
+    return { endpoint: this.#endpoint, nextId: 1, spaces: [] };
   }
 
-  async #loadOnce() {
-    const initial = await this.#readDocument();
-    await this.#markSpacesWithoutTabs(initial);
-  }
-
-  async #readDocument() {
-    const empty = { endpoint: this.#endpoint, nextId: 1, spaces: [] };
+  #parseDocument(text) {
     let doc;
     try {
-      doc = JSON.parse(await readFileAtomic(this.#file(), "utf8"));
+      doc = JSON.parse(text);
     } catch {
-      return empty;
+      return this.#emptyDocument();
     }
-    if (!doc || !Array.isArray(doc.spaces)) return empty;
+    if (!doc || !Array.isArray(doc.spaces)) return this.#emptyDocument();
 
     const sameBrowser = doc.endpoint === this.#endpoint;
     const spaces = doc.spaces
@@ -61,7 +55,80 @@ export class TaskSpaceRegistry {
     };
   }
 
-  async #markSpacesWithoutTabs(initial) {
+  async #readDocument(file = this.#file()) {
+    try {
+      return this.#parseDocument(await readFileAtomic(file, "utf8"));
+    } catch {
+      return this.#emptyDocument();
+    }
+  }
+
+  #readDocumentSync() {
+    const file = this.#file();
+    const lockPath = `${file}.lock`;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const doc = this.#parseDocument(readFileSync(file, "utf8"));
+        this.#doc = doc;
+        return doc;
+      } catch (error) {
+        if (error?.code === "ENOENT") {
+          if (existsSync(lockPath)) continue;
+          const empty = this.#emptyDocument();
+          this.#doc = empty;
+          return empty;
+        }
+        if (RETRYABLE_SYNC_READ_CODES.has(error?.code)) continue;
+        break;
+      }
+    }
+    return this.#doc || this.#emptyDocument();
+  }
+
+  async #ensureInitialized() {
+    const file = this.#file();
+    if (this.#loadedFile === file) return false;
+    if (!this.#loading || this.#loadingFile !== file) {
+      this.#loadingFile = file;
+      const promise = this.#loadOnce(file).finally(() => {
+        if (this.#loading === promise) {
+          this.#loading = null;
+          this.#loadingFile = null;
+        }
+      });
+      this.#loading = promise;
+    }
+    await this.#loading;
+    return true;
+  }
+
+  async #loadOnce(file) {
+    const initial = await this.#readDocument(file);
+    await this.#markSpacesWithoutTabs(initial, file);
+    this.#loadedFile = file;
+  }
+
+  async #refresh() {
+    const initializedNow = await this.#ensureInitialized();
+    if (!initializedNow) {
+      this.#doc = await this.#readDocument();
+    }
+    return this.#doc;
+  }
+
+  async withLock(fn, file = this.#file()) {
+    if (this.#lockContext.getStore() === file) {
+      return fn();
+    }
+    const release = await acquireFileLock(file);
+    try {
+      return await this.#lockContext.run(file, fn);
+    } finally {
+      await release();
+    }
+  }
+
+  async #markSpacesWithoutTabs(initial, file) {
     const hasTabs = initial.spaces.some((space) => (space.tabTargetIds || []).length > 0);
     if (!hasTabs) {
       this.#doc = initial;
@@ -80,13 +147,12 @@ export class TaskSpaceRegistry {
       return tabs.length > 0 && !tabs.some((targetId) => live.has(targetId));
     });
     if (!needsMark) {
-      this.#doc = initial;
+      this.#doc = await this.#readDocument(file);
       return;
     }
     const checkedIds = new Set(initial.spaces.flatMap((space) => space.tabTargetIds || []));
-    const release = await this.#acquireLock();
-    try {
-      const doc = await this.#readDocument();
+    await this.withLock(async () => {
+      const doc = await this.#readDocument(file);
       let changed = false;
       for (const space of doc.spaces) {
         const tabs = space.tabTargetIds || [];
@@ -101,63 +167,51 @@ export class TaskSpaceRegistry {
         changed = true;
       }
       this.#doc = doc;
-      if (changed) await this.#writeDocument();
-    } finally {
-      await release();
-    }
-  }
-
-  async #acquireLock() {
-    return acquireFileLock(this.#file());
+      if (changed) await this.#writeDocument(file);
+    }, file);
   }
 
   async #mutate(apply) {
-    const release = await this.#acquireLock();
-    try {
-      this.#doc = await this.#readDocument();
+    const file = this.#file();
+    return this.withLock(async () => {
+      this.#doc = await this.#readDocument(file);
       const result = await apply();
-      await this.#writeDocument();
+      await this.#writeDocument(file);
       return result;
-    } finally {
-      await release();
-    }
+    }, file);
   }
 
-  async #writeDocument() {
-    await atomicWriteFile(this.#file(), JSON.stringify(this.#doc, null, 2), "utf8");
+  async #writeDocument(file = this.#file()) {
+    await atomicWriteFile(file, JSON.stringify(this.#doc, null, 2), "utf8");
   }
 
   peek(id) {
-    if (!this.#doc) return null;
-    return this.#doc.spaces.find((space) => space.id === id) || null;
+    const doc = this.#readDocumentSync();
+    return doc.spaces.find((space) => space.id === id) || null;
   }
 
   peekAll() {
-    return this.#doc ? this.#doc.spaces : [];
+    return this.#readDocumentSync().spaces;
   }
 
   async all() {
-    await this.#load();
-    return this.#doc.spaces;
+    return (await this.#refresh()).spaces;
   }
 
   async get(id) {
-    await this.#load();
-    return this.#doc.spaces.find((space) => space.id === id) || null;
+    return (await this.#refresh()).spaces.find((space) => space.id === id) || null;
   }
 
   async nextId() {
-    await this.#load();
-    return this.#doc.nextId;
+    return (await this.#refresh()).nextId;
   }
 
   async findByName(name) {
-    await this.#load();
-    return this.#doc.spaces.find((space) => space.name === name) || null;
+    return (await this.#refresh()).spaces.find((space) => space.name === name) || null;
   }
 
   async add({ name, tabTargetId, ownership = AGENT }) {
-    await this.#load();
+    await this.#ensureInitialized();
     return this.#mutate(async () => {
       const existing = this.#doc.spaces.find((space) => space.name === name);
       if (existing) {
@@ -188,7 +242,7 @@ export class TaskSpaceRegistry {
   }
 
   async update(id, patch) {
-    await this.#load();
+    await this.#ensureInitialized();
     return this.#mutate(async () => {
       const space = this.#doc.spaces.find((candidate) => candidate.id === id);
       if (!space) return null;
@@ -198,7 +252,7 @@ export class TaskSpaceRegistry {
   }
 
   async addTab(id, targetId) {
-    await this.#load();
+    await this.#ensureInitialized();
     return this.#mutate(async () => {
       const space = this.#doc.spaces.find((candidate) => candidate.id === id);
       if (!space) return null;
@@ -212,7 +266,7 @@ export class TaskSpaceRegistry {
   }
 
   async remove(id) {
-    await this.#load();
+    await this.#ensureInitialized();
     await this.#mutate(async () => {
       this.#doc.spaces = this.#doc.spaces.filter((space) => space.id !== id);
     });

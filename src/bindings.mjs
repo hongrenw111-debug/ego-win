@@ -264,16 +264,28 @@ export class WindowsBindings {
       if (!activeSpaceIds.has(spaceId)) this.#activeTargetIds.delete(spaceId);
     }
     if (includeUnattributed) {
-      for (const targetId of await this.#unattributedPages()) targets.add(targetId);
+      const unattributed = await this.#withRegistryLock(() => this.#unattributedPages());
+      for (const targetId of unattributed) targets.add(targetId);
     }
     for (const targetId of targets) {
+      await this.#cursor?.invalidate?.(targetId);
       await this.#cdp.call("Target.closeTarget", { targetId }).catch(() => {});
       this.#clearActiveTarget(targetId);
     }
     return targets.size;
   }
 
+  async #withRegistryLock(fn) {
+    if (typeof this.#registry.withLock === "function") {
+      return this.#registry.withLock(fn);
+    }
+    return fn();
+  }
+
   async #unattributedPages() {
+    const { targetInfos = [] } = await this.#cdp
+      .call("Target.getTargets")
+      .catch(() => ({ targetInfos: [] }));
     const claimed = new Set();
     for (const space of await this.#registry.all().catch(() => [])) {
       for (const targetId of space.tabTargetIds || []) claimed.add(targetId);
@@ -281,9 +293,6 @@ export class WindowsBindings {
     for (const remembered of this.#attributedTabs.values()) {
       for (const targetId of remembered) claimed.add(targetId);
     }
-    const { targetInfos = [] } = await this.#cdp
-      .call("Target.getTargets")
-      .catch(() => ({ targetInfos: [] }));
     return targetInfos
       .filter((target) => target.type === "page" && !claimed.has(target.targetId))
       .map((target) => target.targetId);
@@ -389,6 +398,9 @@ export class WindowsBindings {
 
   #onTargetDestroyed(params) {
     this.#clearActiveTarget(params?.targetId);
+    if (typeof params?.targetId === "string") {
+      void this.#cursor?.invalidate?.(params.targetId);
+    }
   }
 
   #observeActivation(payload, spaceId) {
@@ -471,24 +483,29 @@ export class WindowsBindings {
       return egoError("Profile not found", "EGO_PROFILE_NOT_FOUND");
     }
     const op = (async () => {
-      const existing = await this.#registry.findByName(name);
-      if (existing) {
-        return existing.ownership === "user"
-          ? egoError("Task space name in use", "EGO_TASK_SPACE_NAME_IN_USE")
-          : { id: existing.id, taskId: existing.name, name: existing.name };
-      }
+      const result = await this.#withRegistryLock(async () => {
+        const existing = await this.#registry.findByName(name);
+        if (existing) {
+          return existing.ownership === "user"
+            ? { error: egoError("Task space name in use", "EGO_TASK_SPACE_NAME_IN_USE") }
+            : { space: existing, created: false };
+        }
 
-      if (this.#sweepUnclaimed) await this.#dropUnclaimedPages();
-      const { targetId } = await this.#cdp.call("Target.createTarget", {
-        url: "about:blank",
+        const { targetId } = await this.#cdp.call("Target.createTarget", {
+          url: "about:blank",
+        });
+        const space = await this.#registry.add({ name, tabTargetId: targetId });
+        this.#attributedTabs.set(space.id, new Set([targetId]));
+        this.#selected = space.id;
+        this.#activeTargetIds.set(space.id, targetId);
+        if (this.#sweepUnclaimed) await this.#dropUnclaimedPages();
+        return { space, targetId, created: true };
       });
-      const space = await this.#registry.add({ name, tabTargetId: targetId });
-      this.#attributedTabs.set(space.id, new Set([targetId]));
-      await this.#registry.update(space.id, { tabTargetIds: [targetId] });
-      this.#selected = space.id;
-      this.#activeTargetIds.set(space.id, targetId);
-      if (this.#overlayEnabled) await this.#cursor?.watch(targetId);
-      return { id: space.id, taskId: space.name, name: space.name };
+      if (result.error) return result.error;
+      if (result.created && this.#overlayEnabled) {
+        await this.#cursor?.watch(result.targetId);
+      }
+      return { id: result.space.id, taskId: result.space.name, name: result.space.name };
     })();
     this.#trackWrite(op);
     return op;
@@ -533,8 +550,8 @@ export class WindowsBindings {
       return egoError(`Task space not found: ${spaceId}`, "EGO_TASK_SPACE_NOT_FOUND");
     }
     for (const targetId of this.#ownedTabIds(space)) {
+      await this.#cursor?.invalidate?.(targetId);
       await this.#cdp.call("Target.closeTarget", { targetId }).catch(() => {});
-      this.#cursor?.invalidate(targetId);
     }
     this.#attributedTabs.delete(space.id);
     this.#activeTargetIds.delete(space.id);
@@ -621,11 +638,14 @@ export class WindowsBindings {
   async createTab(url) {
     requireString(url, "url");
     const op = this.#requireAgentSpace(async (space) => {
-      const { targetId } = await this.#cdp.call("Target.createTarget", { url });
-      const persisted = this.#assignTab(space.id, targetId);
-      this.#activeTargetIds.set(space.id, targetId);
+      const targetId = await this.#withRegistryLock(async () => {
+        const { targetId: createdId } = await this.#cdp.call("Target.createTarget", { url });
+        const persisted = this.#assignTab(space.id, createdId);
+        this.#activeTargetIds.set(space.id, createdId);
+        await persisted;
+        return createdId;
+      });
       if (this.#overlayEnabled) await this.#cursor?.watch(targetId);
-      await persisted;
       return { targetId, url, active: true };
     });
     this.#trackWrite(op);

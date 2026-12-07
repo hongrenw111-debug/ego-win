@@ -331,3 +331,37 @@ test("TaskSpaceRegistry survives 6 concurrent readers x 40 concurrent mutations 
     }
   });
 });
+
+test("already-loaded registry observes cross-process handOff, addTab, and remove immediately", async () => {
+  await withStateDir("ego-win-reg-fresh-", async () => {
+    const endpoint = "ws://127.0.0.1:9341/fresh";
+    const cdp = fakeCdp({
+      targets: [
+        { type: "page", targetId: "tab-1" },
+        { type: "page", targetId: "tab-2" },
+      ],
+    });
+    const writer = new TaskSpaceRegistry(cdp, endpoint, { port: 9341 });
+    const space = await writer.add({ name: "shared", tabTargetId: "tab-1" });
+
+    const reader = new TaskSpaceRegistry(cdp, endpoint, { port: 9341 });
+    assert.equal((await reader.get(space.id))?.controlHeldBy, "agent");
+    assert.equal(reader.peek(space.id)?.controlHeldBy, "agent");
+
+    await writer.update(space.id, {
+      ownership: "agentDelegatedToUser",
+      controlHeldBy: "user",
+    });
+    await writer.addTab(space.id, "tab-2");
+
+    assert.equal((await reader.get(space.id))?.controlHeldBy, "user");
+    assert.equal((await reader.all())[0]?.controlHeldBy, "user");
+    assert.deepEqual((await reader.findByName("shared"))?.tabTargetIds, ["tab-1", "tab-2"]);
+    assert.equal(reader.peek(space.id)?.controlHeldBy, "user");
+    assert.deepEqual(reader.peekAll()[0]?.tabTargetIds, ["tab-1", "tab-2"]);
+
+    await writer.remove(space.id);
+    assert.equal(await reader.get(space.id), null);
+    assert.equal(reader.peek(space.id), null);
+  });
+});
