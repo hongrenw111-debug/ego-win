@@ -150,13 +150,7 @@ for Windows-specific Chromium, CDP, and Node runtime pitfalls.
 
 ## License
 
-This project (`ego-win`) is licensed under the **PolyForm Noncommercial License 1.0.0** (SPDX: `PolyForm-Noncommercial-1.0.0`); see [LICENSE](LICENSE).
-
-- **Free for noncommercial use**: Personal study, academic research, and noncommercial use are free (keep the Required Notice and license terms).
-- **Commercial use requires prior written permission**: Any commercial use — including commercial product integration, SaaS hosting, paid app store or Skill marketplace listing/resale, or use for commercial advantage — requires a separate written commercial license from the author in advance.
-- **非商业许可声明**：个人学习、科研与非商业用途免费；任何商业化用途（包括商业产品集成、SaaS 托管、付费应用商店/Skill 市场上架转售等）必须事先取得作者书面商业许可。
-- Commercial licensing inquiries: `hongrenw111@gmail.com`
-- Required Notice: `Copyright 2026 hongrenw111-debug (https://github.com/hongrenw111-debug)`
+This project (`ego-win`) is licensed under the **MIT License** (SPDX: `MIT`); see [LICENSE](LICENSE).
 
 ## Upstream license
 

@@ -16,5 +16,5 @@
     "build:sdk": "node scripts/build-sdk.mjs",
     "check:hygiene": "node scripts/check-public-hygiene.mjs"
   },
-  "license": "PolyForm-Noncommercial-1.0.0"
+  "license": "MIT"
 }
